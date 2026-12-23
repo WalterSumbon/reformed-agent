@@ -11,6 +11,7 @@ include!("adapter_impl/message_routing.rs");
 pub(super) mod draft_stream;
 mod polling;
 mod rich_text;
+mod telegram_html;
 mod text_delivery;
 
 #[async_trait]

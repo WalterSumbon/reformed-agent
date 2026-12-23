@@ -278,6 +278,10 @@ if [[ "${RUN_SETUP_HELP}" == "true" ]]; then
   assert_contains "${SETUP_HELP_OUT}" "Run the interactive setup wizard"
 fi
 
+SMOKE_PHASE=gateway-help
+GATEWAY_HELP="$(run_capture gateway-help "${BIN_DIR}/reformed" gateway --help)"
+assert_contains "${GATEWAY_HELP}" 'Start or manage the gateway server'
+
 SMOKE_PHASE=auth-status
 AUTH_OUT="$(run_capture auth-status "${BIN_DIR}/reformed" auth status openai)"
 assert_contains "${AUTH_OUT}" "Auth status"

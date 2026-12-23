@@ -1,6 +1,42 @@
 use super::*;
 
 impl TelegramAdapter {
+    fn render_telegram_text<'a>(
+        &self,
+        text: &str,
+        mode: Option<&'a str>,
+    ) -> (String, Option<&'a str>) {
+        if mode == Some("MarkdownV2") && self.config.parse_markdown {
+            return (super::telegram_html::render(text), Some("HTML"));
+        }
+        (self.outgoing_text_for_parse_mode(text, mode), mode)
+    }
+
+    // Retry only a rejected entity parse, never an ambiguous transport error.
+    async fn send_rendered<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        mut body: serde_json::Value,
+        original: &str,
+    ) -> Result<TelegramResponse<T>, GatewayError> {
+        if body["parse_mode"] != "HTML" || !self.config.parse_markdown {
+            return self.send_json_with_thread_fallback(method, body).await;
+        }
+        match self
+            .send_json_with_thread_fallback(method, body.clone())
+            .await
+        {
+            Err(err) if err.to_string().contains("parse entities") => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("parse_mode");
+                }
+                body["text"] = serde_json::Value::String(original.to_string());
+                self.send_json_with_thread_fallback(method, body).await
+            }
+            result => result,
+        }
+    }
+
     /// Send a text message, splitting into multiple messages if it exceeds
     /// the 4096 character limit.
     pub async fn send_text(
@@ -79,7 +115,7 @@ impl TelegramAdapter {
         let mut message_ids = Vec::new();
 
         for (i, chunk) in chunks.iter().enumerate() {
-            let rendered_chunk = self.outgoing_text_for_parse_mode(chunk, parse_mode);
+            let (rendered_chunk, parse_mode) = self.render_telegram_text(chunk, parse_mode);
             let mut body = serde_json::json!({
                 "chat_id": chat_id,
                 "text": rendered_chunk,
@@ -111,9 +147,8 @@ impl TelegramAdapter {
                 }
             }
 
-            let resp: TelegramResponse<SentMessage> = self
-                .send_json_with_thread_fallback("sendMessage", body)
-                .await?;
+            let resp: TelegramResponse<SentMessage> =
+                self.send_rendered("sendMessage", body, chunk).await?;
 
             if let Some(msg) = resp.result {
                 message_ids.push(msg.message_id);
@@ -209,8 +244,8 @@ impl TelegramAdapter {
         parse_mode: Option<&str>,
         message_thread_id: Option<i64>,
     ) -> Result<(), GatewayError> {
-        let rendered_text = self.outgoing_text_for_parse_mode(text, parse_mode);
-        let rendered_text = truncate_chars(&rendered_text, MAX_MESSAGE_LENGTH);
+        let clipped = truncate_chars(text, MAX_MESSAGE_LENGTH);
+        let (rendered_text, parse_mode) = self.render_telegram_text(&clipped, parse_mode);
 
         let mut body = serde_json::json!({
             "chat_id": chat_id,
@@ -227,7 +262,7 @@ impl TelegramAdapter {
         }
 
         let _resp: TelegramResponse<serde_json::Value> = self
-            .send_json_with_thread_fallback("editMessageText", body)
+            .send_rendered("editMessageText", body, &clipped)
             .await?;
         Ok(())
     }
