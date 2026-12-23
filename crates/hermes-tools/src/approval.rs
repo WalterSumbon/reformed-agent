@@ -497,7 +497,7 @@ fn has_sudo_password_env() -> bool {
         .unwrap_or(false)
 }
 
-fn yolo_mode_from_env() -> bool {
+pub(crate) fn yolo_mode_from_env() -> bool {
     std::env::var("HERMES_YOLO_MODE")
         .map(|v| {
             let v = v.trim().to_ascii_lowercase();

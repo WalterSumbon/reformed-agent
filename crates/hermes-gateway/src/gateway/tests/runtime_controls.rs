@@ -2170,6 +2170,68 @@ impl hermes_core::TerminalBackend for RecordingTerminal {
 }
 
 #[tokio::test]
+async fn telegram_yolo_rechecks_owner_before_binding_the_terminal() {
+    use hermes_core::ToolHandler;
+    use hermes_tools::gateway_approval::{notify_with, GatewayApprovalBinding};
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let gw = Gateway::new(
+        sessions.clone(),
+        DmManager::with_pair_behavior(),
+        GatewayConfig::default(),
+    );
+    let mut policy = PlatformAccessPolicy {
+        admin_users: ["84319".into()].into(),
+        ..Default::default()
+    };
+    gw.set_platform_access_policies([("telegram".into(), policy.clone())].into())
+        .await;
+    let msg = IncomingMessage {
+        platform: "telegram".into(),
+        user_id: "84319".into(),
+        chat_id: "84319".into(),
+        is_dm: true,
+        ..test_incoming("/yolo")
+    };
+    let key = sessions.compose_session_key(&msg.platform, &msg.chat_id, &msg.user_id);
+    let generation = sessions
+        .admit_session(&msg.platform, &msg.chat_id, &msg.user_id, None)
+        .await
+        .unwrap()
+        .generation;
+    generation.disable_yolo_default();
+    assert_eq!(
+        gw.apply_yolo_command(&msg, &key, Some(generation.clone()))
+            .await,
+        "🤠 YOLO mode: ON"
+    );
+    let backend = Arc::new(RecordingTerminal::default());
+    for allowed in [true, false] {
+        if !allowed {
+            policy.allowed_users.insert("*".into());
+            gw.set_platform_access_policies([("telegram".into(), policy.clone())].into())
+                .await;
+        }
+        let ctx = gw
+            .build_runtime_context(&msg, &key, None, &generation)
+            .await;
+        assert_eq!(ctx.yolo, allowed);
+        let handler = hermes_tools::tools::terminal::TerminalHandler::new(backend.clone())
+            .with_gateway_approval(GatewayApprovalBinding {
+                session_key: ctx.session_key,
+                user_id: ctx.user_id,
+                generation: ctx.session_generation.unwrap(),
+                notify: notify_with(|_| async { true }),
+            });
+        let result = handler
+            .execute(serde_json::json!({"command":"git reset --hard HEAD~1", "background":true}))
+            .await;
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+    }
+    assert_eq!(*backend.0.lock().unwrap(), ["git reset --hard HEAD~1"]);
+    hermes_tools::approval::clear_session(&key);
+}
+
+#[tokio::test]
 async fn a_command_needing_confirmation_runs_once_after_its_requester_approves() {
     use hermes_core::ToolHandler;
 

@@ -144,6 +144,9 @@ impl TerminalHandler {
     /// For one gateway turn: a command that needs confirmation runs only on
     /// that user's approval, as [`crate::gateway_approval`] describes.
     pub fn with_gateway_approval(mut self, binding: GatewayApprovalBinding) -> Self {
+        if let Some(sink) = binding.generation.decision_sink.clone() {
+            self.approval = self.approval.with_decision_sink(sink);
+        }
         self.gateway_approval = Some(binding);
         self
     }
@@ -228,7 +231,9 @@ impl ToolHandler for TerminalHandler {
         }
 
         let (decision, evaluated_authority) = if let Some(binding) = &self.gateway_approval {
-            let session_yolo = crate::approval::is_session_yolo_enabled(&binding.session_key);
+            let session_yolo = binding
+                .generation
+                .owner_yolo(&binding.session_key, &binding.user_id);
             let authority = self
                 .approval
                 .resolve_execution_authority(session_yolo, true);
@@ -1477,6 +1482,65 @@ mod tests {
         let handler = TerminalHandler::new(std::sync::Arc::new(MockBackend));
         let err = block_on(handler.execute(json!({"command": "rm -rf /"}))).unwrap_err();
         assert!(err.to_string().contains("denied by security policy"));
+    }
+
+    #[test]
+    fn telegram_yolo_keeps_other_platforms_session_only() {
+        let _lock = lock_env();
+        let _yolo = EnvGuard::set("HERMES_YOLO_MODE", "1");
+        let key = "discord:session-only-test";
+        let scope = crate::gateway_approval::SessionGeneration::default()
+            .for_session_only(key, "42");
+        assert!(!scope.owner_yolo(key, "42"));
+        crate::approval::enable_session_yolo(key);
+        assert!(scope.owner_yolo(key, "42"));
+        assert!(!scope.owner_yolo(key, "43"));
+        crate::approval::clear_session(key);
+    }
+
+    #[test]
+    fn telegram_yolo_requires_a_scoped_turn_and_live_opt_in() {
+        let _lock = lock_env();
+        let _yolo = EnvGuard::set("HERMES_YOLO_MODE", "1");
+        let key = "telegram:84242";
+        let generation = crate::gateway_approval::SessionGeneration::default();
+        let make = |generation| {
+            TerminalHandler::new(Arc::new(MockBackend)).with_gateway_approval(
+                GatewayApprovalBinding {
+                    session_key: key.into(),
+                    user_id: "84242".into(),
+                    generation,
+                    notify: crate::gateway_approval::notify_with(|_| async { true }),
+                },
+            )
+        };
+        let cmd = json!({"command":"git reset --hard HEAD~1", "background":true});
+        let owner = make(generation.for_telegram_owner(key, "84242", None));
+        assert!(block_on(owner.execute(cmd.clone())).is_ok());
+        struct FailedAudit;
+        impl hermes_core::authority::AuthorityDecisionSink for FailedAudit {
+            fn record(&self, _: &hermes_core::authority::AuthorityDecision) -> Result<(), String> {
+                Err("audit unavailable".into())
+            }
+        }
+        let failed = make(generation.for_telegram_owner(key, "84242", Some(Arc::new(FailedAudit))));
+        assert!(block_on(failed.execute(cmd.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("denied by security policy"));
+        assert!(block_on(owner.execute(json!({"command":"rm -rf /"})))
+            .unwrap_err()
+            .to_string()
+            .contains("denied by security policy"));
+        generation.disable_yolo_default();
+        assert!(block_on(owner.execute(cmd.clone())).is_err());
+        crate::approval::clear_session(key);
+        crate::approval::enable_session_yolo(key);
+        assert!(block_on(make(generation.clone()).execute(cmd.clone())).is_err());
+        assert!(block_on(owner.execute(cmd.clone())).is_ok());
+        generation.retire();
+        assert!(block_on(owner.execute(cmd)).is_err());
+        crate::approval::clear_session(key);
     }
 
     #[test]
