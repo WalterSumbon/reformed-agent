@@ -46,6 +46,44 @@ async fn route_yolo(
 }
 
 #[tokio::test]
+async fn telegram_yolo_requires_one_explicit_admin_in_their_own_dm() {
+    let (gw, _) = yolo_gateway(DmManager::with_pair_behavior()).await;
+    let owner = IncomingMessage {
+        platform: "telegram".into(),
+        ..yolo_from("4242", "4242", true)
+    };
+    for (admins, allowed, expected) in [
+        (vec!["4242"], vec![], true),
+        (vec!["4242"], vec!["4242"], true),
+        (vec![], vec!["4242"], false),
+        (vec!["*"], vec![], false),
+        (vec!["4242"], vec!["*"], false),
+        (vec!["4242", "77"], vec![], false),
+        (vec!["4242"], vec!["77"], false),
+    ] {
+        let policy = PlatformAccessPolicy {
+            admin_users: admins.into_iter().map(String::from).collect(),
+            allowed_users: allowed.into_iter().map(String::from).collect(),
+            ..Default::default()
+        };
+        gw.set_platform_access_policies([("telegram".into(), policy)].into())
+            .await;
+        assert_eq!(gw.telegram_yolo_owner(&owner).await, expected);
+        for (user, chat, dm) in [
+            ("4242", "4242", false),
+            ("4242", "-77", true),
+            ("77", "4242", true),
+        ] {
+            let other = IncomingMessage {
+                platform: "telegram".into(),
+                ..yolo_from(user, chat, dm)
+            };
+            assert!(!gw.telegram_yolo_owner(&other).await);
+        }
+    }
+}
+
+#[tokio::test]
 async fn yolo_on_requires_a_gateway_admin() {
     let mut dm = DmManager::with_pair_behavior();
     dm.authorize_user("fixture-member");

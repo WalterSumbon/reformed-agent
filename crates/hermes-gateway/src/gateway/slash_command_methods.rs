@@ -188,9 +188,15 @@ impl Gateway {
 
         // Decided once, so the checks guard the state actually written even if another /yolo
         // turns the bypass off in between.
-        let enable = !hermes_tools::approval::is_session_yolo_enabled(session_key);
+        let telegram = incoming.platform.eq_ignore_ascii_case("telegram");
+        let owner = telegram && self.telegram_yolo_owner(incoming).await;
+        let enable = !(hermes_tools::approval::is_session_yolo_enabled(session_key)
+            || (owner
+                && generation
+                    .as_ref()
+                    .is_some_and(SessionGeneration::yolo_default)));
         let attendance = Self::gateway_turn_attendance(incoming);
-        let is_private = Self::yolo_session_is_private(incoming);
+        let is_private = Self::yolo_session_is_private(incoming) && (!telegram || owner);
         let authority = ExecutionAuthority::new(
             ExecutionOrigin::Gateway,
             PrincipalId::opaque(
@@ -248,6 +254,9 @@ impl Gateway {
                 DecisionReason::SharedChatRefused,
             );
             let _ = self.record_authority_decision(&decision).await;
+            if telegram && incoming.is_dm {
+                return "🚫 Telegram /yolo requires a private DM with the sole explicitly configured admin and no other allowed users.";
+            }
             return "🚫 /yolo can't be turned on in a shared chat: others would inherit auto-approval. Use a direct message.";
         }
         if enable {
@@ -279,10 +288,13 @@ impl Gateway {
         }
         let applied = self
             .session_manager
-            .with_current_generation(session_key, generation, || {
+            .with_current_generation(session_key, generation.clone(), || {
                 if enable {
                     hermes_tools::approval::enable_session_yolo(session_key);
                 } else {
+                    if let Some(scope) = &generation {
+                        scope.disable_yolo_default();
+                    }
                     hermes_tools::approval::disable_session_yolo(session_key);
                 }
             })
@@ -340,6 +352,30 @@ impl Gateway {
                 "test" => true,
                 _ => false,
             }
+    }
+
+    /// Only a single explicitly named Telegram admin, with no other allowed
+    /// users or wildcard, can inherit an environment or session bypass.
+    async fn telegram_yolo_owner(&self, incoming: &IncomingMessage) -> bool {
+        let id = &incoming.user_id;
+        if !incoming.platform.eq_ignore_ascii_case("telegram")
+            || !incoming.is_dm
+            || incoming.chat_id != *id
+            || incoming.thread_id.is_some()
+            || !id
+                .parse::<i64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == *id)
+            || matches!(id.as_str(), "1087968824" | "136817688" | "777000")
+        {
+            return false;
+        }
+        self.platform_access_policy("telegram")
+            .await
+            .is_some_and(|policy| {
+                policy.admin_users.len() == 1
+                    && policy.admin_users.contains(id)
+                    && policy.allowed_users.iter().all(|user| user == id)
+            })
     }
 
     /// Whether this `/yolo` session belongs to its sender alone. Unknown means shared.

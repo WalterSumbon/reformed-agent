@@ -278,6 +278,19 @@ impl Gateway {
             .unwrap_or_default();
         let mcp_reload_generation = *self.mcp_reload_generation.read().await;
 
+        let owner = self.telegram_yolo_owner(incoming).await;
+        let telegram = incoming.platform.eq_ignore_ascii_case("telegram");
+        let turn_generation = if !telegram {
+            generation.for_session_only(session_key, &incoming.user_id)
+        } else if owner {
+            generation.for_telegram_owner(
+                session_key,
+                &incoming.user_id,
+                self.decision_sink.read().await.clone(),
+            )
+        } else {
+            generation.clone()
+        };
         GatewayRuntimeContext {
             session_key: session_key.to_string(),
             logical_session_id: self
@@ -285,7 +298,7 @@ impl Gateway {
                 .logical_session_id(session_key, generation)
                 .await,
             browser,
-            session_generation: Some(generation.clone()),
+            session_generation: Some(turn_generation),
             platform: incoming.platform.clone(),
             chat_id: incoming.chat_id.clone(),
             thread_id: incoming.thread_id.clone(),
@@ -304,7 +317,9 @@ impl Gateway {
             yolo: self
                 .session_manager
                 .with_current_generation(session_key, Some(generation.clone()), || {
-                    hermes_tools::approval::is_session_yolo_enabled(session_key)
+                    (owner && generation.yolo_default())
+                        || ((!telegram || owner)
+                            && hermes_tools::approval::is_session_yolo_enabled(session_key))
                 })
                 .await
                 .unwrap_or(false),

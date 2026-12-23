@@ -47,11 +47,59 @@ where
 #[derive(Clone, Default)]
 pub struct SessionGeneration {
     retired: Arc<Mutex<bool>>,
+    // A turn-local capability, never written into the session manager's shared generation.
+    telegram_owner: Option<(String, String)>,
+    session_only: Option<(String, String)>,
+    pub(crate) decision_sink: Option<hermes_core::authority::SharedDecisionSink>,
+    yolo_default_disabled: Arc<std::sync::atomic::AtomicBool>,
     /// US dollars spent by this generation's turns.
     spent_usd: Arc<Mutex<f64>>,
 }
 
 impl SessionGeneration {
+    /// Other platforms keep their existing session-only opt-in; never inherit env YOLO.
+    pub fn for_session_only(&self, key: &str, user: &str) -> Self {
+        Self {
+            telegram_owner: None,
+            session_only: Some((key.to_owned(), user.to_owned())),
+            ..self.clone()
+        }
+    }
+
+    /// Bind the gateway's verified private Telegram admin to this turn only.
+    pub fn for_telegram_owner(
+        &self,
+        key: &str,
+        user: &str,
+        sink: Option<hermes_core::authority::SharedDecisionSink>,
+    ) -> Self {
+        Self {
+            session_only: None,
+            telegram_owner: Some((key.to_owned(), user.to_owned())),
+            decision_sink: sink,
+            ..self.clone()
+        }
+    }
+
+    /// An explicit /yolo OFF suppresses the environment default until reset.
+    pub fn disable_yolo_default(&self) {
+        self.yolo_default_disabled.store(true, Ordering::Release);
+    }
+
+    pub fn yolo_default(&self) -> bool {
+        !self.yolo_default_disabled.load(Ordering::Acquire) && crate::approval::yolo_mode_from_env()
+    }
+
+    pub(crate) fn owner_yolo(&self, key: &str, user: &str) -> bool {
+        if let Some((k, u)) = &self.session_only {
+            return k == key && u == user && crate::approval::is_session_yolo_enabled(key);
+        }
+        self.telegram_owner
+            .as_ref()
+            .is_some_and(|(k, u)| k == key && u == user)
+            && (crate::approval::is_session_yolo_enabled(key) || self.yolo_default())
+    }
+
     /// Revoke the old scope before clearing session permission state.
     pub fn retire(&self) {
         *self.retired.lock().unwrap_or_else(|e| e.into_inner()) = true;

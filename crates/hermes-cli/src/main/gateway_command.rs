@@ -1187,6 +1187,10 @@ async fn maybe_respond_pending_clarify(
     Some("Clarification received. Continuing task execution...".to_string())
 }
 
+fn suppress_gateway_status(platform: &str, event_type: &str, quiet: Option<&str>) -> bool {
+    quiet == Some("1") && platform.eq_ignore_ascii_case("telegram") && event_type == "lifecycle"
+}
+
 fn build_gateway_agent_callbacks(
     config: &GatewayConfig,
     gateway: &Arc<Gateway>,
@@ -1201,20 +1205,24 @@ fn build_gateway_agent_callbacks(
     let platform_for_status_hook = ctx.platform.clone();
     let user_for_status_hook = ctx.user_id.clone();
     let session_for_status_hook = ctx.session_key.clone();
+    let telegram_quiet = std::env::var("REFORMED_TELEGRAM_QUIET").ok();
     let status_cb = Arc::new(move |event_type: &str, message: &str| {
         if message.trim().is_empty() {
             return;
         }
-        let gw = gateway_for_status.clone();
-        let platform = platform_for_status.clone();
-        let chat_id = chat_for_status.clone();
-        let status_key = event_type.to_string();
-        let msg = message.to_string();
-        tokio::spawn(async move {
-            let _ = gw
-                .send_or_update_status(&platform, &chat_id, &status_key, &msg, None)
-                .await;
-        });
+        // Quiet mode affects chat delivery only; hooks still receive lifecycle events.
+        if !suppress_gateway_status(&platform_for_status, event_type, telegram_quiet.as_deref()) {
+            let gw = gateway_for_status.clone();
+            let platform = platform_for_status.clone();
+            let chat_id = chat_for_status.clone();
+            let status_key = event_type.to_string();
+            let msg = message.to_string();
+            tokio::spawn(async move {
+                let _ = gw
+                    .send_or_update_status(&platform, &chat_id, &status_key, &msg, None)
+                    .await;
+            });
+        }
         let gw_hook = gateway_for_status_hook.clone();
         let platform = platform_for_status_hook.clone();
         let user_id = user_for_status_hook.clone();
@@ -1537,6 +1545,22 @@ mod coverage_gen_main_gateway_command;
 #[cfg(test)]
 mod gateway_command_cov_tests {
     use super::*;
+
+    #[test]
+    fn telegram_quiet_requires_explicit_opt_in() {
+        assert!(suppress_gateway_status("telegram", "lifecycle", Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true")] {
+            assert!(!suppress_gateway_status("telegram", "lifecycle", value));
+        }
+    }
+
+    #[test]
+    fn telegram_quiet_preserves_other_events_and_platforms() {
+        for event in ["error", "approval", "meter", "warning"] {
+            assert!(!suppress_gateway_status("telegram", event, Some("1")));
+        }
+        assert!(!suppress_gateway_status("discord", "lifecycle", Some("1")));
+    }
 
     fn cli_with_dir(dir: &Path) -> Cli {
         let mut cli = <Cli as clap::Parser>::try_parse_from(["reformed"]).unwrap();
